@@ -60,7 +60,85 @@ function resolveBridgePidField(existing = {}, patch = {}) {
 
 export function resolveStateRoot() {
   const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  return pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
+  return pluginDataDir ? path.join(pluginDataDir, "state") : fallbackStateRoot();
+}
+
+let fallbackIsOurs = false;
+
+/**
+ * The fallback root, when it is this account's own. One that is a link or belongs to somebody else is
+ * refused, and makeStateDir makes it closed to others. An earlier version made it as the umask had
+ * it: that one is closed here, and refused when others could write there and left something. Windows
+ * has a temp folder per user.
+ */
+function fallbackStateRoot() {
+  if (fallbackIsOurs || typeof process.getuid !== "function") {
+    return FALLBACK_STATE_ROOT_DIR;
+  }
+  const found = fs.lstatSync(FALLBACK_STATE_ROOT_DIR, { throwIfNoEntry: false });
+  if (!found) {
+    return FALLBACK_STATE_ROOT_DIR;
+  }
+  const refuse = (why) => {
+    throw new Error(
+      `The bridge keeps its runs in ${FALLBACK_STATE_ROOT_DIR} when ${PLUGIN_DATA_ENV} is not set, and ${why}, ` +
+        `so it is not used. Set ${PLUGIN_DATA_ENV} to a folder of your own and try again.`
+    );
+  };
+  if (!found.isDirectory()) {
+    refuse("that is not a folder");
+  }
+  if (found.uid !== process.getuid()) {
+    refuse(`that folder belongs to another account (user id ${found.uid})`);
+  }
+  const setMode = (mode) => {
+    try {
+      fs.chmodSync(FALLBACK_STATE_ROOT_DIR, mode);
+    } catch {
+      // A file system without permissions. The folder is ours.
+    }
+  };
+  const refuseWhatOthersLeft = () => {
+    const left = found.mode & 0o022 ? entryOfAnotherAccount(FALLBACK_STATE_ROOT_DIR) : null;
+    if (left) {
+      // Left open as it was, because a closed one is not looked through the next time.
+      setMode(found.mode & 0o777);
+      refuse(`${left.path} in it belongs to another account (user id ${left.uid})`);
+    }
+  };
+  refuseWhatOthersLeft();
+  if (found.mode & 0o077) {
+    setMode(0o700);
+    // Again, for what came in before it was closed.
+    refuseWhatOthersLeft();
+  }
+  fallbackIsOurs = true;
+  return FALLBACK_STATE_ROOT_DIR;
+}
+
+/** The first thing in the folder, or anywhere below it, that is not this account's, or null. */
+function entryOfAnotherAccount(folder) {
+  for (const name of fs.readdirSync(folder)) {
+    const entry = path.join(folder, name);
+    const found = fs.lstatSync(entry, { throwIfNoEntry: false });
+    if (found && found.uid !== process.getuid()) {
+      return { path: entry, uid: found.uid };
+    }
+    const below = found?.isDirectory() ? entryOfAnotherAccount(entry) : null;
+    if (below) {
+      return below;
+    }
+  }
+  return null;
+}
+
+/** Makes a folder. For one in the fallback root that comes first, on its own, to look at it again. */
+function makeStateDir(dir) {
+  if (`${dir}${path.sep}`.startsWith(`${FALLBACK_STATE_ROOT_DIR}${path.sep}`)) {
+    fs.mkdirSync(FALLBACK_STATE_ROOT_DIR, { recursive: true, mode: 0o700 });
+    fallbackStateRoot();
+  }
+  fs.mkdirSync(dir, { recursive: true });
 }
 
 const DISABLED_FLAG_FILE = "disabled.json";
@@ -381,7 +459,7 @@ export function resolveJobsDir(cwd) {
 }
 
 export function ensureStateDir(cwd) {
-  fs.mkdirSync(resolveJobsDir(cwd), { recursive: true });
+  makeStateDir(resolveJobsDir(cwd));
 }
 
 // Restrictive mode for state/jobs/logs on POSIX; Windows ignores mode bits but still
@@ -395,7 +473,7 @@ const RENAME_MAX_ATTEMPTS = 8;
 // `writeJsonFile` in lib/fs.mjs is a plain writeFileSync with no such guarantee.
 export function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  makeStateDir(dir);
   const tempPath = path.join(
     dir,
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
@@ -1030,7 +1108,7 @@ export async function acquireGlobalSlot(options = {}) {
   const envWait = Number.parseInt(process.env.GROK_CC_SLOT_WAIT_MS ?? "", 10);
   const waitMs = options.waitMs ?? (Number.isFinite(envWait) && envWait > 0 ? envWait : SLOT_DEFAULT_WAIT_MS);
   const dir = path.join(resolveStateRoot(), SLOTS_DIR_NAME);
-  fs.mkdirSync(dir, { recursive: true });
+  makeStateDir(dir);
 
   const token = `${process.pid}:${randomUUID()}`;
   // Monotonic clock for wait deadlines: wall-clock jumps (sleep/resume, NTP) must not
@@ -1565,7 +1643,8 @@ function survivorPidsAllGone(job, isGone) {
  * `job.logFile` is read back out of `state.json`, and state.json is not always somewhere
  * only we can write. With `CLAUDE_PLUGIN_DATA` unset the state root falls back to
  * `os.tmpdir()/grok-cc-runs-<user>`, and on Linux and macOS that parent is world-writable
- * `/tmp`. A local attacker who creates that directory before the first run — the name is
+ * `/tmp`. (fallbackStateRoot refuses a foreign one since 0.4.1; this check came first and stays.)
+ * A local attacker who creates that directory before the first run — the name is
  * derived from the username, so it is predictable — owns its contents, and every path in
  * the state file becomes an argument to `fs.unlinkSync` running as the victim. Pruning
  * terminal history would then delete whatever the file names: an ssh key, a password

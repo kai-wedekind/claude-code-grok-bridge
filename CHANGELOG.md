@@ -10,7 +10,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **[fork]** — this fork introduced it, in code upstream does not have. Ours to own.
 - **[new]** — a capability upstream does not have at all, so there is no defect to attribute.
 
-The line is drawn by reading the upstream tree as it stood at each release — `92b76a6` up to 0.3.3, `8070d2f` for 0.4.0 — not by recollection.
+The line is drawn by reading the upstream tree as it stood at each release — `92b76a6` up to 0.3.3, `8070d2f` for 0.4.0 and 0.4.1 — not by recollection.
+
+## [0.4.1] — 2026-12-29
+
+Security fixes and nothing else. **Update if you review folders you got from somebody else, or if other people have an account on the machine you run this on.** A repository could still get git to run a command of its own while `review` or `critique` collected its changes, and two folders were within reach of other accounts on the same machine.
+
+**How to take it:** the usual sequence under "Staying up to date" in the README. A clone that holds 0.4.0 takes it with `git pull`.
+
+### Security
+
+- [fork] **A reviewed repository could still have git run a command of its choosing while its changes were collected.** git runs commands that a repository's own configuration names, and since 0.3.3 the bridge switches those off before it reads one. Some got past it, and each of them is closed now:
+
+  - a hook that the configuration defines itself (`hook.<name>.command`), which git knows since 2.54 and which does not depend on the folder for hooks;
+  - a filter whose name holds an equals sign or a line separator, and one whose name is not valid UTF-8, for which the review is now refused with an error that says why;
+  - a filter in a file that is included only for a certain remote, when that remote is named in `config.worktree` or in your own configuration;
+  - a filter in the configuration of a submodule;
+  - an extension that the repository adds to your Git LFS (`lfs.extension.<name>.clean`);
+  - in a partial clone, the command or the address from which git downloads an object it misses.
+
+  Such a configuration comes with an archive, a copied working tree or a shared folder. A `git clone` does not bring it, so a repository you cloned yourself was not exposed to this. `SECURITY.md` now lists what is closed and what is not.
+
+- [fork] **On Windows, another account on the same machine could get a git hook to run as you during a review.** While it collects the context of a `review` or `critique`, the bridge tells git to look for hooks in a place that does not exist, so that it finds none. That place was a folder name at the root of the drive, `C:\grok-cc-hooks-intentionally-absent`, and Windows lets every account that can sign in create a folder there by default. A hook put into it would have run as you with the next review. It is now a path below something that is not a folder, where none can be created: the `node.exe` that runs the bridge on Windows, `/dev/null` on Linux and macOS, where the old place was one that only root could create. A Windows machine that only you use was not exposed to this.
+
+  ⚠ **You may find that folder on your drive without anybody having attacked you.** Git LFS creates it by itself when you review a repository that uses it, and puts its own four hooks there: `post-checkout`, `post-commit`, `post-merge` and `pre-push`, each of which only calls `git lfs`. Nothing uses the folder after the update, so you can delete it. If it holds anything else, find out where that came from first.
+
+- **On Linux and macOS the bridge now checks that its fallback state folder is your own.** This concerns calls from outside Claude Code, without `CLAUDE_PLUGIN_DATA`, where runs are kept in `grok-cc-runs-<user>` in the temp folder. The folder is made closed to other accounts, where the file system has permissions, and one of yours that an earlier version left open is closed on first use. The bridge refuses a folder that belongs to another account, that is a link, or that others could write to and left something in, with an error that says to set `CLAUDE_PLUGIN_DATA` to a folder of your own. The log of `check --verify-tools` goes into a temp folder with a random name. If you share a Linux or macOS machine with other people, update.
+
+### Changed
+
+Three things a `review` or `critique` does differently because of the first fix:
+
+- **Submodules:** a review still shows a submodule that stands on another commit, and no longer says that one has modified or untracked content, because git would have to start inside it to find out. For that, start a review inside the submodule.
+- **Partial clones:** an object that is missing from the repository is an error now instead of a download. The error names the way out: run `git diff HEAD` or `git diff <base>...HEAD` there once yourself, and start the review again.
+- **Filters you have too:** where the repository and your own configuration define the same filter, yours is used. A repository with `git lfs install --local` can therefore be reviewed on a machine that has Git LFS set up, which failed before. One that switches your filter off is still read without it.
 
 ## [0.4.0] — 2026-11-23
 

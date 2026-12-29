@@ -513,8 +513,11 @@ function verifyDisallowedToolIds(cwd) {
     unmatched: [],
     error
   });
-  const debugFile = path.join(os.tmpdir(), `grok-cc-toolcheck-${process.pid}-${Date.now()}.log`);
+  let debugDir = null;
   try {
+    // A folder with a random name: another account can guess one made of process id and time.
+    debugDir = fs.mkdtempSync(path.join(os.tmpdir(), "grok-cc-toolcheck-"));
+    const debugFile = path.join(debugDir, "debug.log");
     // ⚠ The same flags a real read-only run uses, not a minimal subset. A probe that spawns a
     // DIFFERENT session from the one we ship can only answer for the session it spawned — and
     // the requirement graph, which is the thing that killed us, is a property of the whole flag
@@ -585,7 +588,7 @@ function verifyDisallowedToolIds(cwd) {
     return unknown(error instanceof Error ? error.message : String(error));
   } finally {
     try {
-      fs.rmSync(debugFile, { force: true });
+      if (debugDir) fs.rmSync(debugDir, { recursive: true, force: true });
     } catch {
     }
   }

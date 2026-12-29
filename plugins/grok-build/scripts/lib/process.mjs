@@ -81,7 +81,8 @@ export function resolveExecutable(command, env = process.env, options = {}) {
     return null;
   }
 
-  const pathValue = env?.PATH ?? env?.Path ?? "";
+  // Windows ignores the case of the name, and only process.env itself does so as well.
+  const pathValue = env?.PATH ?? Object.entries(env ?? {}).find(([key]) => /^path$/i.test(key))?.[1] ?? "";
   const cacheKey = `${name}::${pathValue}`;
   if (executableCache.has(cacheKey) && !options.out) {
     return executableCache.get(cacheKey);

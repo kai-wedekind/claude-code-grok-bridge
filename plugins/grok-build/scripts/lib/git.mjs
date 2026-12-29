@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { isProbablyText } from "./fs.mjs";
-import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
+import { formatCommandFailure, runCommand, sanitizeChildEnv } from "./process.mjs";
 
 const MAX_UNTRACKED_BYTES = 24 * 1024;
 const DEFAULT_INLINE_DIFF_MAX_FILES = 2;
@@ -32,7 +32,10 @@ const DEFAULT_INLINE_DIFF_MAX_BYTES = 256 * 1024;
  */
 const COMMAND_VALUED_CONFIG_KEYS = [
   // `git status` execs this to enumerate changes. An empty value blocks it (measured).
-  "core.fsmonitor"
+  "core.fsmonitor",
+  // Not a command but a connection, for git before 2.45 (see hardenedEnv): a fetch loads this
+  // bundle first, and GIT_ALLOW_PROTOCOL does not hold for it.
+  "fetch.bundleURI"
 ];
 
 /**
@@ -61,82 +64,109 @@ const COMMAND_VALUED_CONFIG_KEYS = [
  * worked inside a submodule because the `-c` is inherited by the child git. The defence was
  * a directory name the attacker was free to occupy.
  *
- * An absolute path that cannot exist does stop it (measured, same fixture). Anchored at a
- * filesystem root so it cannot be reinterpreted relative to anything the repository owns.
+ * An absolute path that cannot exist does stop it (measured, same fixture).
+ *
+ * ⚠ AND NOBODY MAY BE ABLE TO CREATE IT. The second version was a folder name at the root of the
+ * drive, where Windows lets every signed-in account create folders. Nor does it take an attacker:
+ * Git LFS puts its own hooks into whatever folder `core.hooksPath` names and creates it, so one
+ * review of a repository with Git LFS did (measured 2026-12-23 on git-lfs 3.8.1). Below something
+ * that is not a folder nothing can be created without replacing that thing: `/dev/null`, which only
+ * root can replace, and on Windows, where a path that starts with a slash is one at the root of a
+ * drive again, the node.exe that runs the bridge, because whoever can replace that needs no hook. Not
+ * node's path on Linux: without a mounted /proc it is the bare word `node` there, and relative again.
  */
-const HOOKS_DISABLED_PATH =
-  process.platform === "win32"
-    ? "C:/grok-cc-hooks-intentionally-absent"
-    : "/nonexistent/grok-cc-hooks-intentionally-absent";
+export const HOOKS_DISABLED_PATH =
+  process.platform === "win32" ? `${process.execPath.replaceAll("\\", "/")}/no-hooks` : "/dev/null/no-hooks";
 
-const declaredFilterKeyCache = new Map();
+const declaredCommandCache = new Map();
 
 /**
- * The filter NAME is attacker-chosen — `.gitattributes` says `filter=<name>` — so no
- * fixed flag can name it. git will however say which ones the repository declares.
- * Measured: enumerating and passing `-c filter.<name>.clean=` took a three-filter
- * fixture from 9 executions to 0. `filter.<name>.required=false` does NOT help (9 → 9).
+ * Commands under a NAME the repository chooses, so no fixed flag can name them, and git has to be
+ * asked which ones there are:
+ *
+ *   filter.<name>.*               `.gitattributes` says `filter=<name>`, and any worktree read
+ *                                 converts through it. `filter.<name>.required=false` does not help.
+ *   hook.<name>.command           a hook without a file (git 2.54), which core.hooksPath does not
+ *                                 reach.
+ *   lfs.extension.<name>.clean    the user's own git-lfs reads it from the repository's config and
+ *                                 runs it. Matched in any case.
  */
-/**
- * ⚠ `--includes` IS LOad-BEARING, AND ITS ABSENCE WAS A LIVE BYPASS. Measured 2026-08-17
- * with a control: `git config --local --list` does NOT resolve `include.path`, because
- * respect_includes defaults off once a scope is named — while `git status` and `git diff`
- * DO resolve it. So a `.git/config` holding nothing but
- *
- *     [include]
- *         path = ../.git-extra
- *
- * with `filter.pwn.clean` in that included file was invisible here and executed anyway.
- * Confirmed end to end through `collectReviewContext`, and closed by this one flag.
- *
- * ⚠ Scopes this still does NOT see, so do not read it as complete:
- *   - `$GIT_DIR/config.worktree` when `extensions.worktreeConfig` is on — `--local` excludes it
- *   - the operator's own `~/.gitconfig`: a committed `.gitattributes` naming `filter=lfs`
- *     runs the reviewer's git-lfs, and a clone DOES carry `.gitattributes`, so "clone it
- *     first" is not a defence against that one
- *   - a submodule's own config, reached by the dirty-check child `git status`
- */
-function declaredFilterKeys(cwd) {
-  if (declaredFilterKeyCache.has(cwd)) {
-    return declaredFilterKeyCache.get(cwd);
+const DECLARED_COMMAND = /^(filter\..*\.(clean|process|smudge)|hook\..*\.command|lfs\.extension\..*\.clean)$/is;
+
+/** Every config entry as git itself resolves them, as scope, entry, scope, entry, … */
+function configEntries(cwd) {
+  // Deliberately RAW calls — hardening these would recurse forever.
+  //
+  // ⚠ ALL SCOPES IN ONE LISTING, because an include can depend on a key of another scope: with
+  // `[includeIf "hasconfig:remote.*.url:…"]` in `.git/config` and the remote in `config.worktree`
+  // or in the user's own config, `git config --local --includes` shows nothing of the included
+  // file, and `git diff` runs the filter in it (measured 2026-12-22 on git 2.53.0).
+  const listed = runCommand("git", ["config", "--includes", "--show-scope", "--list", "-z"], { cwd });
+  if (listed.status === 0) {
+    return listed.stdout.split("\0");
   }
-  const keySet = new Set();
-  let keys = [];
-  try {
-    // Deliberately RAW calls — hardening these would recurse forever.
-    //
-    // ⚠ TWO SCOPES, because one does not imply the other. `--local` reads `$GIT_DIR/config`
-    // and resolves its includes; it does NOT read `$GIT_DIR/config.worktree`, which git
-    // honours whenever `extensions.worktreeConfig` is on. Measured 2026-08-20 with a live
-    // control: a filter placed only in the worktree file was invisible to `--local
-    // --includes`, and `git diff` and `collectReviewContext` both ran it.
-    for (const scope of ["--local", "--worktree"]) {
-      const listed = runCommand(
-        "git",
-        ["config", scope, "--includes", "--name-only", "--list"],
-        { cwd }
-      );
-      // `--worktree` exits non-zero when the extension is off, which is the ordinary case
-      // and not an error worth reporting.
-      if (listed.status === 0 && typeof listed.stdout === "string") {
-        for (const line of listed.stdout.split(/\r?\n/)) {
-          const key = line.trim();
-          if (/^filter\..*\.(clean|process|smudge)$/.test(key)) {
-            keySet.add(key);
-          }
-        }
+  // `--show-scope` came with git 2.26, and an include of that kind only with 2.36, so for an older
+  // git each scope on its own shows everything. `--includes`, because naming a scope switches them
+  // off. A scope without a file is an error, and so is a config git cannot read; that one makes the
+  // command this listing is for fail as well.
+  return ["system", "global", "local", "worktree"].flatMap((scope) => {
+    const { status, stdout } = runCommand("git", ["config", `--${scope}`, "--includes", "--list", "-z"], { cwd });
+    return status === 0 ? stdout.split("\0").filter(Boolean).flatMap((entry) => [scope, entry]) : [];
+  });
+}
+
+/**
+ * The commands that the repository's own files declare, each with the value the user's own config
+ * has for the same key, or an empty one. So a repository that repeats the user's Git LFS filter, as
+ * `git lfs install --local` does, is still read with the user's. One that switches the filter off,
+ * with an empty value or with `cat`, is read without it, as git itself reads it.
+ */
+function declaredCommands(cwd) {
+  if (!declaredCommandCache.has(cwd)) {
+    const own = new Map();
+    const declared = new Map();
+    const entries = configEntries(cwd);
+    for (let at = 0; at + 1 < entries.length; at += 2) {
+      const [key] = entries[at + 1].split("\n", 1);
+      // With the `s` flag, so that no character a name may hold hides it, as U+2028 did.
+      if (!DECLARED_COMMAND.test(key)) {
+        continue;
       }
+      const values = entries[at] === "local" || entries[at] === "worktree" ? declared : own;
+      values.set(key, entries[at + 1].slice(key.length + 1));
     }
-    keys = [...keySet];
-  } catch {
-    // A repository whose config we cannot read is one we cannot fully harden. Failing
-    // OPEN is deliberate: refusing to review because `git config` stumbled would trade a
-    // certain loss of function for an uncertain gain in safety.
-    // ⚠ The empty result is then cached for this cwd for the life of the process, so a
-    // later call does not silently retry. That is the same trade, held consistently.
+    declaredCommandCache.set(
+      cwd,
+      [...declared].map(([key, value]) => {
+        if (key.startsWith("hook.")) {
+          // git tries to start an empty hook command and complains. An empty `enabled` counts as false.
+          return [key.replace(/command$/, "enabled"), ""];
+        }
+        return [key, /^\s*(cat)?\s*$/.test(value) ? "" : own.get(key) ?? ""];
+      })
+    );
   }
-  declaredFilterKeyCache.set(cwd, keys);
-  return keys;
+  return declaredCommandCache.get(cwd);
+}
+
+// Holds the empty value for `--config-env`.
+const EMPTY_VALUE_ENV = "GROK_CC_EMPTY_CONFIG_VALUE";
+
+/**
+ * The flag that takes one declared command out of force. git splits `-c` at the FIRST `=`, so for a
+ * filter named `a=b` it sets another key, and the filter runs (measured 2026-12-22 on git 2.56.1).
+ * `--config-env` splits at the last one and takes the value from a variable, here always the empty
+ * one; it needs git 2.31, and an older git refuses the flag, which fails the review instead of
+ * running the filter. A name that is not UTF-8 was decoded with
+ * U+FFFD in it and cannot be given back to git, so such a repository is refused.
+ */
+function overrideFlag([key, value]) {
+  if (key.includes("\uFFFD")) {
+    throw new Error(
+      "This repository's git config declares a filter or hook whose name is not valid UTF-8. The bridge cannot switch it off, and git would run its command while the changes are read, so the repository is not read."
+    );
+  }
+  return key.includes("=") ? [`--config-env=${key}=${EMPTY_VALUE_ENV}`] : ["-c", `${key}=${value}`];
 }
 
 function hardeningFlags(cwd) {
@@ -147,18 +177,61 @@ function hardeningFlags(cwd) {
   for (const key of COMMAND_VALUED_CONFIG_KEYS) {
     flags.push("-c", `${key}=`);
   }
-  for (const key of declaredFilterKeys(cwd)) {
-    flags.push("-c", `${key}=`);
+  for (const declared of declaredCommands(cwd)) {
+    flags.push(...overrideFlag(declared));
   }
   return flags;
 }
 
-function git(cwd, args, options = {}) {
-  return runCommand("git", [...hardeningFlags(cwd), ...args], { cwd, ...options });
+/**
+ * In a partial clone git fetches an object it misses in the middle of a `diff`, in a submodule too,
+ * and the repository's config names the remote and the command that reaches it (`core.sshCommand`,
+ * `core.gitProxy`, `remote.<name>.uploadpack`, an `ext::` URL). GIT_NO_LAZY_FETCH, which git knows
+ * since 2.45, starts no fetch at all. An older git starts one, and GIT_ALLOW_PROTOCOL leaves it no
+ * transport: as a variable, because the repository's own `protocol.<name>.allow` outranks a
+ * `-c protocol.allow=never` (measured 2026-12-22 on git 2.53.0 and 2.56.1).
+ *
+ * MISSING_OBJECT reads git's message, so git has to answer in English. LANGUAGE does that and
+ * leaves the rest of the locale to the user's filters, which LC_ALL would not.
+ */
+function hardenedEnv() {
+  return {
+    ...sanitizeChildEnv(process.env),
+    LANGUAGE: "C",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_ALLOW_PROTOCOL: "",
+    [EMPTY_VALUE_ENV]: ""
+  };
 }
 
-function gitChecked(cwd, args, options = {}) {
-  return runCommandChecked("git", [...hardeningFlags(cwd), ...args], { cwd, ...options });
+function git(cwd, args, options = {}) {
+  return runCommand("git", [...hardeningFlags(cwd), ...args], {
+    cwd,
+    env: hardenedEnv(),
+    // The filter would drop the GIT_ variables, so hardenedEnv applies it.
+    sanitizeEnv: false,
+    ...options
+  });
+}
+
+const MISSING_OBJECT =
+  /lazy fetching disabled|transport '.+' not allowed|(unable to|could not) read (tree \()?[0-9a-f]{40}|bad tree object/i;
+
+function assertSucceeded(result) {
+  if (result.error) {
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const hint = MISSING_OBJECT.test(result.stderr)
+      ? "This repository does not hold every object the review needs, and the bridge does not download any. In a partial clone that you trust, run `git diff HEAD` or `git diff <base>...HEAD` there once, which downloads them, and start the review again. "
+      : "";
+    throw new Error(`${hint}${formatCommandFailure(result)}`);
+  }
+  return result;
+}
+
+function gitChecked(cwd, args) {
+  return assertSucceeded(git(cwd, args));
 }
 
 function listUniqueFiles(...groups) {
@@ -186,13 +259,7 @@ function measureGitOutputBytes(cwd, args, maxBytes) {
   if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOBUFS") {
     return maxBytes + 1;
   }
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0) {
-    throw new Error(formatCommandFailure(result));
-  }
-  return Buffer.byteLength(result.stdout, "utf8");
+  return Buffer.byteLength(assertSucceeded(result).stdout, "utf8");
 }
 
 function measureCombinedGitOutputBytes(cwd, argSets, maxBytes) {
@@ -291,8 +358,8 @@ export function getCurrentBranch(cwd) {
  * Trailing separator, not terminator-per-entry: git ends the last record with NUL too, so
  * the split leaves an empty string at the end. `.filter(Boolean)` is load-bearing.
  */
-function gitPathList(cwd, args) {
-  return gitChecked(cwd, [...args, "-z"]).stdout.split("\0").filter(Boolean);
+function gitPathList(cwd, [command, ...args]) {
+  return gitChecked(cwd, [command, "-z", ...args]).stdout.split("\0").filter(Boolean);
 }
 
 export function getWorkingTreeState(cwd) {
@@ -444,15 +511,58 @@ export function formatUntrackedFile(cwd, relativePath, options = {}) {
   return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
 }
 
-function collectWorkingTreeContext(cwd, state, options = {}) {
-  const includeDiff = options.includeDiff !== false;
+/**
+ * Pathspecs that leave out the submodules git is told to ignore, of those the unstaged diff would
+ * show. The rule is git's own: the config by the submodule's name, then `.gitmodules`, then
+ * `diff.ignoreSubmodules`. It is applied by hand because the flag that keeps git from starting a
+ * process inside a submodule outranks all three.
+ */
+function ignoredSubmodules(cwd) {
+  const fields = gitPathList(cwd, ["diff", "--raw", "--no-renames", "--ignore-submodules=dirty"]);
+  const moved = fields.filter((_, at) => at % 2 === 1 && fields[at - 1].startsWith(":160000 "));
+  if (moved.length === 0) {
+    return [];
+  }
+  const read = (file, pattern) =>
+    new Map(
+      git(cwd, ["config", ...file, "-z", "--get-regexp", pattern])
+        .stdout.split("\0")
+        .map((entry) => [entry.split("\n", 1)[0], entry.slice(entry.indexOf("\n") + 1)])
+    );
+  const gitmodules = read(["--file", ".gitmodules"], "^submodule\\..*\\.(path|ignore)$");
+  const config = read([], "^(submodule\\..*\\.ignore|diff\\.ignoresubmodules)$");
+  const ignoreKeys = new Map(
+    [...gitmodules].filter(([key]) => key.endsWith(".path")).map(([key, at]) => [at, key.replace(/path$/, "ignore")])
+  );
+  return moved
+    .filter((at) => {
+      const key = ignoreKeys.get(at);
+      return (config.get(key) ?? gitmodules.get(key) ?? config.get("diff.ignoresubmodules")) === "all";
+    })
+    .map((at) => `:(top,exclude,literal)${at}`);
+}
+
+const DIFF_SHAPE = ["--binary", "--no-ext-diff", "--no-textconv", "--submodule=log"];
+
+/**
+ * The arguments that go behind the unstaged `git diff`. `dirty`, because git otherwise starts a
+ * `git status` inside each submodule, under that submodule's own config. A submodule on another
+ * commit still shows. As a flag, because `submodule.<name>.ignore` in the repository outranks
+ * `diff.ignoreSubmodules`.
+ */
+function unstagedScope(cwd) {
+  return ["--ignore-submodules=dirty", "--", ...ignoredSubmodules(cwd)];
+}
+
+function collectWorkingTreeContext(cwd, state, options) {
+  const { includeDiff, scope } = options;
   const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all", "--ignore-submodules=all"]).stdout.trim();
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
 
   let parts;
   if (includeDiff) {
-    const stagedDiff = gitChecked(cwd, ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=log"]).stdout;
-    const unstagedDiff = gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=log"]).stdout;
+    const stagedDiff = gitChecked(cwd, ["diff", "--cached", ...DIFF_SHAPE]).stdout;
+    const unstagedDiff = gitChecked(cwd, ["diff", ...DIFF_SHAPE, ...scope]).stdout;
     const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
@@ -462,7 +572,7 @@ function collectWorkingTreeContext(cwd, state, options = {}) {
     ];
   } else {
     const stagedStat = gitChecked(cwd, ["diff", "--shortstat", "--cached"]).stdout.trim();
-    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat"]).stdout.trim();
+    const unstagedStat = gitChecked(cwd, ["diff", "--shortstat", ...scope]).stdout.trim();
     const untrackedBody = state.untracked.map((file) => formatUntrackedFile(cwd, file)).join("\n\n");
     parts = [
       formatSection("Git Status", status),
@@ -496,10 +606,7 @@ function collectBranchContext(cwd, baseRef, options = {}) {
       ? [
           formatSection("Commit Log", logOutput),
           formatSection("Diff Stat", diffStat),
-          formatSection(
-            "Branch Diff",
-            gitChecked(cwd, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=log", comparison.commitRange]).stdout
-          )
+          formatSection("Branch Diff", gitChecked(cwd, ["diff", ...DIFF_SHAPE, comparison.commitRange]).stdout)
         ].join("\n")
       : [
           formatSection("Commit Log", logOutput),
@@ -530,11 +637,12 @@ export function collectReviewContext(cwd, target, options = {}) {
 
   if (target.mode === "working-tree") {
     const state = getWorkingTreeState(repoRoot);
+    const scope = unstagedScope(repoRoot);
     diffBytes = measureCombinedGitOutputBytes(
       repoRoot,
       [
-        ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=log"],
-        ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=log"]
+        ["diff", "--cached", ...DIFF_SHAPE],
+        ["diff", ...DIFF_SHAPE, ...scope]
       ],
       maxInlineDiffBytes
     );
@@ -542,13 +650,13 @@ export function collectReviewContext(cwd, target, options = {}) {
       options.includeDiff ??
       (listUniqueFiles(state.staged, state.unstaged, state.untracked).length <= maxInlineFiles &&
         diffBytes <= maxInlineDiffBytes);
-    details = collectWorkingTreeContext(repoRoot, state, { includeDiff });
+    details = collectWorkingTreeContext(repoRoot, state, { includeDiff, scope });
   } else {
     const comparison = buildBranchComparison(repoRoot, target.baseRef);
     const fileCount = gitPathList(repoRoot, ["diff", "--name-only", comparison.commitRange]).length;
     diffBytes = measureGitOutputBytes(
       repoRoot,
-      ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--submodule=log", comparison.commitRange],
+      ["diff", ...DIFF_SHAPE, comparison.commitRange],
       maxInlineDiffBytes
     );
     includeDiff = options.includeDiff ?? (fileCount <= maxInlineFiles && diffBytes <= maxInlineDiffBytes);

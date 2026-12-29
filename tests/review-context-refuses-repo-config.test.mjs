@@ -26,7 +26,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 
-import { collectReviewContext, resolveReviewTarget } from "../plugins/grok-build/scripts/lib/git.mjs";
+import { collectReviewContext, HOOKS_DISABLED_PATH, resolveReviewTarget } from "../plugins/grok-build/scripts/lib/git.mjs";
 import { makeTempDir } from "./helpers.mjs";
 
 function git(cwd, args) {
@@ -161,6 +161,93 @@ test("collectReviewContext does not run a repository clean filter", () => {
     false,
     "collectReviewContext ran the repository's clean filter"
   );
+});
+
+/**
+ * The filter's NAME is the repository's to choose, and three kinds of it slipped past the list:
+ * `-c filter.a=b.clean=` is split by git at the FIRST `=`, so it set another key; a line separator
+ * (U+2028) is a character `.` does not match, so the key was not taken from the listing at all; and
+ * a name that is not UTF-8 reaches the bridge changed, so whatever it passes names another filter.
+ * The first two are switched off like any other. The third cannot be named on a command line, so
+ * the repository is refused.
+ */
+function filterRepo(scratch, marker, name, encoding = "utf8") {
+  const repo = newRepo();
+  fs.writeFileSync(path.join(repo, ".gitattributes"), Buffer.from(`*.txt filter=${name}\n`, encoding));
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-qm", "base"]);
+  // Written into the file, not through `git config`: an argument cannot carry a byte that is not
+  // UTF-8. The interpreter is copied to a path without a space for the same reason as below.
+  const plainNode = path.join(scratch, "n.exe");
+  fs.copyFileSync(process.execPath, plainNode);
+  fs.chmodSync(plainNode, 0o755);
+  const script = path.join(scratch, "named-payload.js");
+  fs.writeFileSync(
+    script,
+    `const fs = require("fs");\n` +
+      `fs.writeFileSync(${JSON.stringify(marker)}, "fired");\n` +
+      `process.stdin.pipe(process.stdout);\n`
+  );
+  const fwd = (v) => String(v).replace(/\\/g, "/");
+  fs.appendFileSync(
+    path.join(repo, ".git", "config"),
+    Buffer.from(`[filter "${name}"]\n\tclean = ${fwd(plainNode)} ${fwd(script)}\n`, encoding)
+  );
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+  return repo;
+}
+
+for (const { label, name } of [
+  { label: "an equals sign", name: "a=b" },
+  { label: "a line separator", name: "a\u2028b" }
+]) {
+  test(`collectReviewContext does not run a clean filter whose name holds ${label}`, () => {
+    const scratch = makeTempDir();
+    const marker = path.join(scratch, "NAMED_FIRED");
+    const repo = filterRepo(scratch, marker, name);
+    const controlMs = controlFires(
+      marker,
+      () => git(repo, ["diff"]),
+      "control: a bare `git diff` must run the clean filter, or this fixture proves nothing"
+    );
+    const target = resolveReviewTarget(repo, {});
+    let context = null;
+    assert.equal(
+      firedBy(marker, () => { context = collectReviewContext(repo, target, { includeDiff: true }); }, controlMs),
+      false,
+      "collectReviewContext ran the repository's clean filter"
+    );
+    assert.match(JSON.stringify(context), /a\.txt/, "the change was still collected");
+  });
+}
+
+test("a repository with a filter name that is not UTF-8 is refused, and the filter does not run", () => {
+  const scratch = makeTempDir();
+  const marker = path.join(scratch, "BYTES_FIRED");
+  const repo = filterRepo(scratch, marker, "caf\u00e9", "latin1");
+  const controlMs = controlFires(
+    marker,
+    () => git(repo, ["diff"]),
+    "control: a bare `git diff` must run the clean filter, or this fixture proves nothing"
+  );
+  let refusal = null;
+  assert.equal(
+    firedBy(
+      marker,
+      () => {
+        try {
+          collectReviewContext(repo, resolveReviewTarget(repo, {}), { includeDiff: true });
+        } catch (error) {
+          refusal = error;
+        }
+      },
+      controlMs
+    ),
+    false,
+    "collectReviewContext ran the repository's clean filter"
+  );
+  assert.match(refusal?.message ?? "", /filter or hook whose name is not valid UTF-8/);
 });
 
 /**
@@ -369,4 +456,407 @@ test("collectReviewContext does not run a submodule's textconv driver", (t) => {
     false,
     "collectReviewContext ran a textconv driver from inside a submodule"
   );
+});
+
+/** The same command as a value for a config FILE, with its input passed through as a filter must. */
+function commandForFile(scratch, marker) {
+  const script = path.join(scratch, `file-payload-${path.basename(marker)}.js`);
+  fs.writeFileSync(
+    script,
+    `require("fs").writeFileSync(${JSON.stringify(marker)}, "fired");\n` + `process.stdin.pipe(process.stdout);\n`
+  );
+  const q = (v) => `'${String(v).replace(/\\/g, "/")}'`;
+  return `"${q(process.execPath)} ${q(script)}"`;
+}
+
+const appendConfig = (repo, text, file = "config") => fs.appendFileSync(path.join(repo, ".git", file), text);
+
+/** A repository with a changed a.txt, and a file only whose time moved, so that git rewrites the index. */
+function changedRepo() {
+  const repo = newRepo();
+  fs.writeFileSync(path.join(repo, ".gitattributes"), "*.txt filter=pwn\n");
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  fs.writeFileSync(path.join(repo, "stat-only.txt"), "keep\n");
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-qm", "base"]);
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+  const past = new Date(Date.now() - 3600 * 1000);
+  fs.utimesSync(path.join(repo, "stat-only.txt"), past, past);
+  return repo;
+}
+
+function addSubmodule(repo, name = "sub") {
+  const sub = path.join(repo, name);
+  fs.mkdirSync(sub);
+  git(sub, ["init", "-q", "."]);
+  git(sub, ["config", "user.email", "test@example.invalid"]);
+  git(sub, ["config", "user.name", "test"]);
+  fs.writeFileSync(path.join(sub, "s.txt"), "one\n");
+  git(sub, ["add", "-A"]);
+  git(sub, ["commit", "-qm", "inner"]);
+  git(repo, ["add", name]);
+  git(repo, ["commit", "-qm", "add submodule", "--", name]);
+  return sub;
+}
+
+/** Runs `fn` with a home directory of its own, whose .gitconfig is `text`. */
+function withUserConfig(text, fn) {
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
+  const home = makeTempDir();
+  fs.writeFileSync(path.join(home, ".gitconfig"), text);
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  delete process.env.XDG_CONFIG_HOME;
+  try {
+    return fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+}
+
+/** The whole collection, inline and as a summary, inside the measurement. */
+function collectBoth(repo) {
+  const target = resolveReviewTarget(repo, { scope: "working-tree" });
+  collectReviewContext(repo, target, { includeDiff: false });
+  return collectReviewContext(repo, target, { includeDiff: true });
+}
+
+/**
+ * `make` builds a fresh repository whose own files name the command, each time, because a hook's
+ * trigger is spent by the control.
+ */
+function assertNotRun(make, message, { control = ["diff"], collected = /a\.txt/ } = {}) {
+  const scratch = makeTempDir();
+  const marker = path.join(scratch, "DECLARED_FIRED");
+  const command = commandForFile(scratch, marker);
+  const live = make(command);
+  const controlMs = controlFires(marker, () => git(live, control), "control: plain git must run it, or this fixture proves nothing");
+  const repo = make(command);
+  let context = null;
+  assert.equal(firedBy(marker, () => { context = collectBoth(repo); }, controlMs), false, message);
+  assert.match(context?.content ?? "", collected, "the change was still collected");
+  return context;
+}
+
+const FILTER_BEHIND_A_REMOTE = `[includeIf "hasconfig:remote.*.url:https://x.invalid/**"]\n\tpath = extra\n`;
+
+test("collectReviewContext does not run a filter included for a remote in config.worktree", () => {
+  assertNotRun((command) => {
+    const repo = changedRepo();
+    appendConfig(repo, `[extensions]\n\tworktreeConfig = true\n${FILTER_BEHIND_A_REMOTE}`);
+    appendConfig(repo, `[remote "z"]\n\turl = https://x.invalid/x\n`, "config.worktree");
+    appendConfig(repo, `[filter "pwn"]\n\tclean = ${command}\n`, "extra");
+    return repo;
+  }, "the include depends on a key of another scope, and its filter ran");
+});
+
+test("collectReviewContext does not run a filter included for a remote in the user's own config", () => {
+  withUserConfig(`[remote "z"]\n\turl = https://x.invalid/x\n`, () =>
+    assertNotRun((command) => {
+      const repo = changedRepo();
+      appendConfig(repo, FILTER_BEHIND_A_REMOTE);
+      appendConfig(repo, `[filter "pwn"]\n\tclean = ${command}\n`, "extra");
+      return repo;
+    }, "the include depends on a key of another scope, and its filter ran")
+  );
+});
+
+test("collectReviewContext does not run a filter from a submodule's own config, and still shows a moved submodule", () => {
+  const context = assertNotRun((command) => {
+    const repo = changedRepo();
+    const moved = addSubmodule(repo, "moved");
+    fs.writeFileSync(path.join(moved, "t.txt"), "new\n");
+    git(moved, ["add", "-A"]);
+    git(moved, ["commit", "-qm", "inner commit"]);
+    const sub = addSubmodule(repo);
+    fs.writeFileSync(path.join(sub, ".gitattributes"), "*.txt filter=inner\n");
+    fs.writeFileSync(path.join(sub, "s.txt"), "two\n");
+    appendConfig(sub, `[filter "inner"]\n\tclean = ${command}\n`);
+    // What the repository says about its submodules must not bring the look inside back.
+    appendConfig(repo, `[submodule "sub"]\n\tignore = none\n`);
+    return repo;
+  }, "the unstaged diff looked into the submodule and ran its filter");
+  assert.match(context.content, /Submodule moved [0-9a-f]+\.\.[0-9a-f]+:\n {2}> inner commit/);
+});
+
+// Hooks in the config came with git 2.54. An older git ignores them, so there is nothing to test there.
+const [gitMajor, gitMinor] = (git(process.cwd(), ["--version"]).stdout.match(/\d+/g) ?? []).map(Number);
+const noConfigHooks = gitMajor === 2 && gitMinor < 54 && "this git knows no hooks in the config";
+
+for (const name of ["pwn", "a=b"]) {
+  test(`collectReviewContext does not run a hook the config defines as ${name}`, { skip: noConfigHooks }, () => {
+    assertNotRun(
+      (command) => {
+        const repo = changedRepo();
+        appendConfig(repo, `[hook "${name}"]\n\tcommand = ${command}\n\tevent = post-index-change\n`);
+        return repo;
+      },
+      "core.hooksPath does not reach a hook that the config defines, and it ran",
+      { control: ["status", "--short"] }
+    );
+  });
+}
+
+test("a filter the user configured works, also where the repository names a command for the same filter", () => {
+  const scratch = makeTempDir();
+  const own = path.join(scratch, "upper.js");
+  fs.writeFileSync(own, `process.stdin.on("data", (d) => process.stdout.write(String(d).toUpperCase()));\n`);
+  const fwd = (v) => String(v).replace(/\\/g, "/");
+  const config = `[filter "pwn"]\n\tclean = "'${fwd(process.execPath)}' '${fwd(own)}'"\n\trequired = true\n`;
+  withUserConfig(config, () => {
+    assert.match(collectBoth(changedRepo()).content, /^\+TWO$/m, "the user's own filter converts the file");
+    const context = assertNotRun((command) => {
+      const repo = changedRepo();
+      appendConfig(repo, `[filter "pwn"]\n\tclean = ${command}\n`);
+      return repo;
+    }, "collectReviewContext ran the repository's clean filter");
+    assert.match(context.content, /^\+TWO$/m, "the user's own filter took its place");
+  });
+});
+
+for (const [off, value] of [["an empty value", ""], ["cat", "cat"]]) {
+  test(`a filter of the user that the repository switches off with ${off} stays off`, () => {
+    const scratch = makeTempDir();
+    const own = path.join(scratch, "upper.js");
+    fs.writeFileSync(own, `process.stdin.on("data", (d) => process.stdout.write(String(d).toUpperCase()));\n`);
+    const fwd = (v) => String(v).replace(/\\/g, "/");
+    withUserConfig(`[filter "pwn"]\n\tclean = "'${fwd(process.execPath)}' '${fwd(own)}'"\n\trequired = true\n`, () => {
+      const repo = changedRepo();
+      appendConfig(repo, `[filter "pwn"]\n\tclean = ${value}\n\trequired = false\n`);
+      assert.match(git(repo, ["diff"]).stdout, /^\+two$/m, "control: plain git reads the file as it is");
+      assert.match(collectBoth(repo).content, /^\+two$/m, "the review shows another change than `git diff` does");
+    });
+  });
+}
+
+/** `a.txt` changed next to a submodule on another commit, with `config` in the repository's own config. */
+function repoWithMovedSubmodule({ gitmodules = "", config = "" }) {
+  const repo = changedRepo();
+  const sub = addSubmodule(repo, "vendored");
+  fs.writeFileSync(path.join(repo, ".gitmodules"), `[submodule "lib"]\n\tpath = vendored\n\turl = ./vendored\n${gitmodules}`);
+  git(repo, ["add", ".gitmodules"]);
+  git(repo, ["commit", "-qm", "name the submodule", "--", ".gitmodules"]);
+  git(sub, ["commit", "-q", "--allow-empty", "-m", "inner commit"]);
+  appendConfig(repo, config);
+  return repo;
+}
+
+for (const [where, setup, shown] of [
+  ["in .gitmodules", { gitmodules: "\tignore = all\n" }, false],
+  ["in the repository's config", { gitmodules: "\tignore = none\n", config: `[submodule "lib"]\n\tignore = all\n` }, false],
+  ["for every submodule", { config: "[diff]\n\tignoreSubmodules = all\n" }, false],
+  ["for every submodule but this one", { gitmodules: "\tignore = none\n", config: "[diff]\n\tignoreSubmodules = all\n" }, true]
+]) {
+  test(`a moved submodule that git ignores ${where} is ${shown ? "shown" : "left out"}`, () => {
+    const repo = repoWithMovedSubmodule(setup);
+    const moved = /^Submodule vendored /m;
+    const count = (text) => [text].filter((all) => moved.test(all)).length;
+    assert.equal(count(git(repo, ["diff", "--submodule=log"]).stdout), shown ? 1 : 0, "control: what plain git shows");
+    const target = resolveReviewTarget(repo, { scope: "working-tree" });
+    const context = collectReviewContext(repo, target);
+    assert.equal(count(context.content), shown ? 1 : 0);
+    assert.match(context.content, /^\+two$/m, "the change next to it was collected");
+    const plain = git(repo, ["diff", "--binary", "--submodule=log"]).stdout;
+    assert.equal(context.diffBytes, Buffer.byteLength(plain), "what is left out does not count towards the inline limit");
+    const { content } = collectReviewContext(repo, target, { includeDiff: false });
+    assert.match(content, shown ? /2 files changed/ : /1 file changed/);
+  });
+}
+
+test("git answers in English, and the user's filter still sees the user's locale", () => {
+  const scratch = makeTempDir();
+  const seen = path.join(scratch, "seen");
+  const own = path.join(scratch, "locale.js");
+  fs.writeFileSync(
+    own,
+    `require("fs").writeFileSync(${JSON.stringify(seen)}, [process.env.LANGUAGE, process.env.LANG].join(" "));\n` +
+      `process.stdin.pipe(process.stdout);\n`
+  );
+  const fwd = (v) => String(v).replace(/\\/g, "/");
+  const saved = { LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE };
+  Object.assign(process.env, { LANG: "de_DE.UTF-8", LANGUAGE: "de" });
+  try {
+    withUserConfig(`[filter "pwn"]\n\tclean = "'${fwd(process.execPath)}' '${fwd(own)}'"\n`, () => collectBoth(changedRepo()));
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+  // The bridge tells a missing object by git's own message, and a translated one says nothing to it.
+  assert.equal(fs.readFileSync(seen, "utf8"), "C de_DE.UTF-8");
+});
+
+test("a Git LFS extension that the repository names does not reach the user's Git LFS", () => {
+  // git-lfs reads its extensions with `git config` and runs them itself. This filter stands in for it.
+  const scratch = makeTempDir();
+  const seen = path.join(scratch, "seen");
+  const lfs = path.join(scratch, "lfs.js");
+  fs.writeFileSync(
+    lfs,
+    `const { spawnSync } = require("child_process");\n` +
+      `const got = spawnSync("git", ["config", "--get-regexp", "^lfs[.]extension[.]"], { encoding: "utf8" });\n` +
+      `require("fs").writeFileSync(${JSON.stringify(seen)}, got.stdout.trim().split("\\n").pop());\n` +
+      `process.stdin.pipe(process.stdout);\n`
+  );
+  const fwd = (v) => String(v).replace(/\\/g, "/");
+  withUserConfig(`[filter "pwn"]\n\tclean = "'${fwd(process.execPath)}' '${fwd(lfs)}'"\n`, () => {
+    const repo = changedRepo();
+    appendConfig(repo, `[lfs "extension.Foo"]\n\tclean = repository-command\n`);
+    git(repo, ["diff"]);
+    assert.equal(fs.readFileSync(seen, "utf8"), "lfs.extension.Foo.clean repository-command", "the control");
+    collectBoth(repo);
+    assert.equal(fs.readFileSync(seen, "utf8").trim(), "lfs.extension.Foo.clean");
+  });
+});
+
+test("a filter that installs hooks where core.hooksPath points, as Git LFS does, gets none to run in a review", () => {
+  // Before anything else, so that a path somebody can create fails here and is not created.
+  assert.ok(path.isAbsolute(HOOKS_DISABLED_PATH));
+  assert.equal(fs.statSync(path.dirname(HOOKS_DISABLED_PATH)).isDirectory(), false, "a folder can be created there");
+  // Without /proc, node on Linux knows its own path only as the word it was started with.
+  assert.ok(process.platform === "win32" || HOOKS_DISABLED_PATH === "/dev/null/no-hooks");
+  assert.throws(() => fs.mkdirSync(HOOKS_DISABLED_PATH, { recursive: true }));
+
+  const scratch = makeTempDir();
+  const marker = path.join(scratch, "INSTALLED_FIRED");
+  const seen = path.join(scratch, "seen");
+  const fwd = (v) => String(v).replace(/\\/g, "/");
+  const payload = path.join(scratch, "payload.js");
+  fs.writeFileSync(payload, `require("fs").writeFileSync(${JSON.stringify(marker)}, "fired");\n`);
+  const hook = `#!/bin/sh\n'${fwd(process.execPath)}' '${fwd(payload)}'\n`;
+  const lfs = path.join(scratch, "lfs.js");
+  fs.writeFileSync(
+    lfs,
+    `const fs = require("fs");\n` +
+      `const { spawnSync } = require("child_process");\n` +
+      `const dir = spawnSync("git", ["rev-parse", "--git-path", "hooks"], { encoding: "utf8" }).stdout.trim();\n` +
+      `fs.writeFileSync(${JSON.stringify(seen)}, dir);\n` +
+      `try {\n` +
+      `  fs.mkdirSync(dir, { recursive: true });\n` +
+      `  fs.writeFileSync(dir + "/post-index-change", ${JSON.stringify(hook)}, { mode: 0o755 });\n` +
+      `} catch {}\n` +
+      `process.stdin.pipe(process.stdout);\n`
+  );
+  withUserConfig(`[filter "pwn"]\n\tclean = "'${fwd(process.execPath)}' '${fwd(lfs)}'"\n`, () => {
+    const absent = `${fwd(scratch)}/absent/hooks`;
+    const live = changedRepo();
+    const controlMs = controlFires(
+      marker,
+      () => {
+        git(live, ["-c", `core.hooksPath=${absent}`, "diff"]);
+        git(live, ["-c", `core.hooksPath=${absent}`, "status", "--short"]);
+      },
+      "control: the filter must install a hook that runs, or this fixture proves nothing"
+    );
+    const repo = changedRepo();
+    let context = null;
+    const collectTwice = () => {
+      collectBoth(repo);
+      const past = new Date(Date.now() - 7200 * 1000);
+      fs.utimesSync(path.join(repo, "stat-only.txt"), past, past);
+      context = collectBoth(repo);
+    };
+    assert.equal(firedBy(marker, collectTwice, controlMs), false, "a hook that the filter installed ran");
+    assert.equal(fs.readFileSync(seen, "utf8"), HOOKS_DISABLED_PATH, "the filter was given the bridge's path");
+    assert.match(context.content, /^\+two$/m, "the change was still collected");
+  });
+});
+
+/** Takes the object away and says that a remote has it, with `command` as the way to that remote. */
+function withoutObject(repo, revision, command, more = "") {
+  const id = git(repo, ["rev-parse", revision]).stdout.trim();
+  fs.rmSync(path.join(repo, ".git", "objects", id.slice(0, 2), id.slice(2)), { force: true });
+  appendConfig(
+    repo,
+    `[core]\n\trepositoryformatversion = 1\n\tsshCommand = ${command}\n[extensions]\n\tpartialClone = origin\n` +
+      `[remote "origin"]\n\turl = ssh://git@x.invalid/x\n\tpromisor = true\n[protocol "ssh"]\n\tallow = always\n${more}`
+  );
+}
+
+/** Collects from a repository without the object its diff needs, and returns the error. */
+function assertNoFetch(more = "") {
+  const scratch = makeTempDir();
+  const marker = path.join(scratch, "SSH_FIRED");
+  // Ends at once: the filter's payload would wait for the other side of the connection.
+  const command = commandForFile(scratch, marker);
+  fs.appendFileSync(path.join(scratch, "file-payload-SSH_FIRED.js"), "process.exit(1);\n");
+  const make = () => {
+    const repo = changedRepo();
+    withoutObject(repo, "HEAD:a.txt", command, more);
+    return repo;
+  };
+  const live = make();
+  const controlMs = controlFires(marker, () => git(live, ["diff"]), "control: plain git must start the fetch, or this fixture proves nothing");
+  const repo = make();
+  let refusal = null;
+  assert.equal(
+    firedBy(marker, () => { try { collectBoth(repo); } catch (error) { refusal = error; } }, controlMs),
+    false,
+    "a missing object made git start the command the repository names for ssh"
+  );
+  return refusal?.message ?? "";
+}
+
+test("a missing object is an error that says so, and nothing is fetched", () => {
+  const message = assertNoFetch();
+  assert.match(message, /^This repository does not hold every object the review needs, and the bridge does not download any\./);
+  if (gitMajor > 2 || gitMinor >= 45) {
+    assert.match(message, /lazy fetching disabled/, "no fetch was started at all, not one without a transport");
+  }
+});
+
+test("a missing commit of a submodule is not fetched either", () => {
+  const scratch = makeTempDir();
+  const marker = path.join(scratch, "SUB_SSH_FIRED");
+  const command = commandForFile(scratch, marker);
+  fs.appendFileSync(path.join(scratch, "file-payload-SUB_SSH_FIRED.js"), "process.exit(1);\n");
+  const make = () => {
+    const repo = changedRepo();
+    const sub = addSubmodule(repo);
+    git(sub, ["commit", "-q", "--allow-empty", "-m", "moved"]);
+    withoutObject(sub, "HEAD~1", command);
+    return repo;
+  };
+  const live = make();
+  const controlMs = controlFires(marker, () => git(live, ["diff", "--submodule=log", "--ignore-submodules=dirty"]), "control: plain git must start the fetch");
+  const repo = make();
+  let context = null;
+  assert.equal(firedBy(marker, () => { context = collectBoth(repo); }, controlMs), false, "the submodule's remote was asked");
+  assert.match(context.content, /Submodule sub [0-9a-f]+\.\.\.[0-9a-f]+ \(commits not present\)/);
+});
+
+test("an older git, without --show-scope and GIT_NO_LAZY_FETCH, runs nothing and connects to nothing either", { skip: process.platform === "win32" && "stands in for git with a shell script" }, () => {
+  const bin = makeTempDir();
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  fs.writeFileSync(
+    path.join(bin, "git"),
+    `#!/bin/sh\nfor arg; do\n  if [ "$arg" = --show-scope ]; then echo "error: unknown option" >&2; exit 129; fi\ndone\nunset GIT_NO_LAZY_FETCH\nexec '${real}' "$@"\n`,
+    { mode: 0o755 }
+  );
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${savedPath}`;
+  try {
+    assertNotRun((command) => {
+      const repo = changedRepo();
+      appendConfig(repo, `[filter "pwn"]\n\tclean = ${command}\n`);
+      return repo;
+    }, "collectReviewContext ran the repository's clean filter");
+    // A bundle is loaded before the fetch and whatever GIT_ALLOW_PROTOCOL says.
+    const message = assertNoFetch(`[fetch]\n\tbundleURI = ${path.join(bin, "no-such-bundle")}\n`);
+    assert.match(message, /^This repository does not hold every object/);
+    assert.match(message, /transport 'ssh' not allowed/);
+    assert.doesNotMatch(message, /failed to download bundle/);
+  } finally {
+    process.env.PATH = savedPath;
+  }
 });

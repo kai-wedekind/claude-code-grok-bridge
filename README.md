@@ -547,7 +547,7 @@ Three things make a point worth recording, all learned by getting them wrong:
 | `CLAUDE_ENV_FILE` | Host env file for session hooks |
 | `CLAUDE_PROJECT_DIR` | Project directory from the host |
 
-State fallback when `CLAUDE_PLUGIN_DATA` is unset: `$TMPDIR/grok-cc-runs-<username>` (username slug from the OS; suffix omitted only if the username cannot be resolved). On Windows, `$TMPDIR` is typically the process temp directory.
+State fallback when `CLAUDE_PLUGIN_DATA` is unset: `$TMPDIR/grok-cc-runs-<username>` (username slug from the OS; suffix omitted only if the username cannot be resolved). On Windows, `$TMPDIR` is typically the process temp directory. On Linux and macOS the bridge makes that folder closed to other accounts, where the file system has permissions, and it refuses to use one that belongs to another account, is a link, or was open and holds something another account left: set `CLAUDE_PLUGIN_DATA` to a folder of your own then.
 
 ## Operations
 

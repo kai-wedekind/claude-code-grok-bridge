@@ -508,6 +508,8 @@ test("resolveExecutable prefers a PATHEXT match and declines extensionless files
   fs.writeFileSync(path.join(dir, "tool.exe"), "binary", "utf8");
   const env = { PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" };
   assert.equal(resolveExecutable("tool", env), path.join(dir, "tool.exe"));
+  // A copy of process.env has the name as the parent process wrote it.
+  assert.equal(resolveExecutable("tool", { path: dir }), path.join(dir, "tool.exe"));
 
   const scriptDir = makeTempDir();
   fs.writeFileSync(path.join(scriptDir, "shim"), "#!/usr/bin/env node", "utf8");
